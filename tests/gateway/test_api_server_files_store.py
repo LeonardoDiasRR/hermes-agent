@@ -7,6 +7,8 @@ capped by ``gateway.platforms.base.get_inbound_media_max_bytes``.
 """
 
 import hashlib
+import json
+import stat
 
 import pytest
 
@@ -114,3 +116,83 @@ def test_profile_isolation(tmp_path, monkeypatch):
     # The refused delete must not have removed B's copy.
     bind_home(monkeypatch, home_b)
     assert reopened_b.read(record["id"]) == b"for b only"
+
+
+@pytest.mark.platforms("posix")
+def test_upload_permission_owner_only(store, tmp_path):
+    record = store.upload(
+        filename="private.txt", data=b"owner only", mime_type="text/plain"
+    )
+    root = tmp_path / "files"
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    assert stat.S_IMODE((root / record["id"]).stat().st_mode) == 0o600
+    assert stat.S_IMODE((root / "index.json").stat().st_mode) == 0o600
+
+
+def test_upload_file_records_prepared_temp_file(store, tmp_path):
+    data = b"spooled upload bytes"
+    spool = tmp_path / "incoming.bin"
+    spool.write_bytes(data)
+
+    record = store.upload_file(
+        spool, "prepared.txt", "text/plain",
+        size=len(data), sha256=hashlib.sha256(data).hexdigest(),
+    )
+
+    assert record["id"].startswith("file_")
+    assert record["filename"] == "prepared.txt"
+    assert record["mime_type"] == "text/plain"
+    assert record["size"] == len(data)
+    assert record["sha256"] == hashlib.sha256(data).hexdigest()
+    assert record["created_at"]
+    # Moved, not copied: the spool path is gone and the payload is persisted.
+    assert not spool.exists()
+    assert store.read(record["id"]) == data
+    assert any(entry["id"] == record["id"] for entry in store.list_files())
+
+
+def test_upload_file_default_mime_type_is_empty(store, tmp_path):
+    data = b"no mime"
+    spool = tmp_path / "incoming2.bin"
+    spool.write_bytes(data)
+    record = store.upload_file(
+        spool, "raw.bin", size=len(data), sha256=hashlib.sha256(data).hexdigest(),
+    )
+    assert record["mime_type"] == ""
+    assert store.read(record["id"]) == data
+
+
+def test_upload_succeeds_under_managed_install(store, monkeypatch):
+    monkeypatch.setattr("hermes_cli.config.is_managed", lambda: True)
+    record = store.upload(
+        filename="managed.txt", data=b"managed ok", mime_type="text/plain"
+    )
+    assert store.read(record["id"]) == b"managed ok"
+
+
+def _write_index(home, payload):
+    root = home / "files"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "index.json").write_text(payload, encoding="utf-8")
+
+
+@pytest.mark.parametrize("record", [
+    pytest.param({
+        "id": "", "filename": "a.txt", "mime_type": "text/plain",
+        "size": 3, "created_at": "2026-12-31T12:00:00+00:00",
+    }, id="empty_id"),
+    pytest.param({
+        "id": "file_neg", "filename": "a.txt", "mime_type": "text/plain",
+        "size": -1, "created_at": "2026-12-31T12:00:00+00:00",
+    }, id="negative_size"),
+])
+def test_corrupt_index_invalid_record_raises_value_error(store, tmp_path, record):
+    _write_index(tmp_path, json.dumps([record]))
+    with pytest.raises(ValueError, match="corrupt files index"):
+        store.list_files()
+
+
+def test_deeply_nested_corrupt_index_raises_value_error(store, tmp_path):
+    _write_index(tmp_path, "[" * 100_000 + "]" * 100_000)
+    with pytest.raises(ValueError, match="corrupt files index"):
+        store.list_files()

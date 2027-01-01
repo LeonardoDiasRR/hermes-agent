@@ -9,7 +9,7 @@ import threading
 from datetime import datetime, UTC
 from pathlib import Path
 
-from gateway.platforms.base import validate_inbound_media_size
+from gateway.platforms.base import _secure_media_cache_dir, validate_inbound_media_size
 from hermes_constants import get_hermes_home
 
 _LOCK = threading.Lock()
@@ -27,13 +27,33 @@ def _load_index(root: Path) -> list[dict]:
         return []
     except json.JSONDecodeError as exc:
         raise ValueError(f"corrupt files index: {exc}") from exc
+    except RecursionError as exc:
+        raise ValueError("corrupt files index: nesting too deep") from exc
     if not isinstance(records, list):
         raise ValueError("corrupt files index: expected a JSON list")
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("corrupt files index: record is not an object")
+        for field in ("id", "filename", "mime_type"):
+            if not isinstance(record.get(field), str):
+                raise ValueError(f"corrupt files index: record {field} is not a string")
+        if not record["id"]:
+            raise ValueError("corrupt files index: record id is empty")
+        if isinstance(record.get("size"), bool) or not isinstance(record.get("size"), int):
+            raise ValueError("corrupt files index: record size is not an int")
+        if record["size"] < 0:
+            raise ValueError("corrupt files index: record size is negative")
+        if not isinstance(record.get("created_at"), str):
+            raise ValueError("corrupt files index: record created_at is not a string")
+        try:
+            datetime.fromisoformat(record["created_at"])
+        except ValueError as exc:
+            raise ValueError("corrupt files index: unparseable created_at") from exc
     return records
 
 
 def _write_index(root: Path, records: list[dict]) -> None:
-    root.mkdir(parents=True, exist_ok=True)
+    _secure_media_cache_dir(root)
     fd, tmp = tempfile.mkstemp(dir=root, prefix=".index.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -50,31 +70,66 @@ def _write_index(root: Path, records: list[dict]) -> None:
 class FilesStore:
     def upload(self, data: bytes, filename: str, mime_type: str = "") -> dict:
         validate_inbound_media_size(len(data))
-        file_id = "file_" + secrets.token_hex(12)
-        record = {
-            "id": file_id,
-            "filename": filename,
-            "mime_type": mime_type,
-            "size": len(data),
-            "sha256": hashlib.sha256(data).hexdigest(),
-            "created_at": datetime.now(UTC).isoformat(),
-        }
-        with _LOCK:
-            root = _root()
-            records = _load_index(root)
-            root.mkdir(parents=True, exist_ok=True)
-            payload = root / file_id
+        root = _root()
+        _secure_media_cache_dir(root)
+        fd, tmp = tempfile.mkstemp(dir=root, prefix=".upload.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            return self.upload_file(
+                Path(tmp), filename, mime_type,
+                size=len(data), sha256=hashlib.sha256(data).hexdigest(),
+            )
+        except BaseException:
             try:
-                payload.write_bytes(data)
-                records.append(record)
-                _write_index(root, records)
-            except BaseException:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def upload_file(
+        self, tmp_path: Path, filename: str, mime_type: str = "",
+        *, size: int, sha256: str,
+    ) -> dict:
+        tmp_path = Path(tmp_path)
+        try:
+            validate_inbound_media_size(size)
+            file_id = "file_" + secrets.token_hex(12)
+            record = {
+                "id": file_id,
+                "filename": filename,
+                "mime_type": mime_type,
+                "size": size,
+                "sha256": sha256,
+                "created_at": datetime.now(UTC).isoformat(),
+            }
+            with _LOCK:
+                root = _root()
+                records = _load_index(root)
+                _secure_media_cache_dir(root)
+                payload = root / file_id
                 try:
-                    payload.unlink()
-                except OSError:
-                    pass
-                raise
-        return dict(record)
+                    os.replace(tmp_path, payload)
+                    try:
+                        os.chmod(payload, 0o600)
+                    except OSError:
+                        pass
+                    records.append(record)
+                    _write_index(root, records)
+                except BaseException:
+                    for path in (payload, tmp_path):
+                        try:
+                            path.unlink()
+                        except OSError:
+                            pass
+                    raise
+            return dict(record)
+        except BaseException:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise
 
     def list_files(self) -> list[dict]:
         with _LOCK:

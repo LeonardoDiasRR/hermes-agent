@@ -1,10 +1,10 @@
 """Materialization behaviour for api_server attachments.
 
-All I/O is injected: fake ``cache_fn``/``fetch_url``/file stores and a fake
-``aiohttp`` for the default URL fetcher. No network, no real cache.
+Network I/O is injected. Real cache tests use the isolated HERMES_HOME.
 """
 import base64
 import socket
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -161,8 +161,23 @@ async def test_dedup_shared_seen_calls_cache_once():
         {"type": "text", "text": "[document 'second.bin' saved at: /cache/x]"},
         {"type": "text", "text": "[Content of second.txt]: same bytes"},
         {"type": "text", "text": "[audio 'sound.wav' saved at: /cache/x]"},
-        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_b64(b'same bytes')}"}},
+        {"type": "text", "text": "[document 'image.png' saved at: /cache/x]"},
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_name", ["broken.png", "original.bin"])
+async def test_dedup_real_cache_invalid_png_stays_document(first_name):
+    seen = {}
+    data = _b64(b"not a PNG")
+    first = await materialize_attachment(
+        AttachmentRef(kind_hint=None, source="base64", data=data, filename=first_name), seen=seen)
+    second = await materialize_attachment(
+        AttachmentRef(kind_hint=None, source="base64", data=data, filename="broken.png"), seen=seen)
+
+    assert (first.kind, first.data_url) == ("document", None)
+    assert (second.kind, second.data_url) == ("document", None)
+    assert first.path == second.path
 
 
 @pytest.mark.asyncio
@@ -324,7 +339,7 @@ async def test_url_private_ip_rejected_as_ssrf(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [None, 500, 302])
+@pytest.mark.parametrize("status", [None, 500])
 async def test_url_transport_and_status_errors(monkeypatch, status):
     _patch_dns(monkeypatch, "93.184.216.34")
 
@@ -337,9 +352,82 @@ async def test_url_transport_and_status_errors(monkeypatch, status):
             return response
 
     monkeypatch.setattr(mod.aiohttp, "ClientSession", Session)
-    code = "ssrf_blocked" if status == 302 else "file_download_failed"
-    with pytest.raises(ValueError, match=f"^{code}:"):
+    with pytest.raises(ValueError, match=r"^file_download_failed:"):
         await mod._fetch_url_bytes("https://example.com/file", 100)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [
+    "https://100.64.0.1/x",
+    "https://100.100.100.200/latest/meta-data/",
+])
+async def test_fetch_url_bytes_blocked_literals_never_request(monkeypatch, url):
+    calls = []
+
+    class RecordingSession(_FakeAioSession):
+        def get(self, url, allow_redirects=True):
+            calls.append(url)
+            return _FakeAioResponse([b"leaked"])
+
+    monkeypatch.setattr(mod.aiohttp, "ClientSession", RecordingSession)
+    with pytest.raises(ValueError, match=r"^ssrf_blocked:"):
+        await mod._fetch_url_bytes(url, 1024)
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_bytes_public_url_returns_body(monkeypatch):
+    async def allow_all(_url):
+        return True
+
+    monkeypatch.setattr("utils.url_safety.async_is_safe_url", allow_all)
+    monkeypatch.setattr(_FakeAioSession, "chunks", [b"hello ", b"world"])
+    monkeypatch.setattr(mod.aiohttp, "ClientSession", _FakeAioSession)
+    assert await mod._fetch_url_bytes("https://example.com/file.txt", 1024) == b"hello world"
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_bytes_redirect_to_private_address_blocked(monkeypatch):
+    calls = []
+
+    class RedirectSession(_FakeAioSession):
+        def get(self, url, allow_redirects=True):
+            calls.append(url)
+            response = _FakeAioResponse([])
+            response.status = 302
+            response.headers = {"Location": "https://127.0.0.1/secret"}
+            return response
+
+    async def safe_unless_private(url):
+        return "127.0.0.1" not in url
+
+    monkeypatch.setattr("utils.url_safety.async_is_safe_url", safe_unless_private)
+    monkeypatch.setattr(mod.aiohttp, "ClientSession", RedirectSession)
+    with pytest.raises(ValueError, match=r"^ssrf_blocked:"):
+        await mod._fetch_url_bytes("https://example.com/start", 1024)
+    assert calls == ["https://example.com/start"]
+
+
+@pytest.mark.asyncio
+async def test_fetch_url_bytes_redirect_to_http_blocked(monkeypatch):
+    calls = []
+
+    class RedirectSession(_FakeAioSession):
+        def get(self, url, allow_redirects=True):
+            calls.append(url)
+            response = _FakeAioResponse([])
+            response.status = 302
+            response.headers = {"Location": "http://example.com/plain"}
+            return response
+
+    async def allow_all(_url):
+        return True
+
+    monkeypatch.setattr("utils.url_safety.async_is_safe_url", allow_all)
+    monkeypatch.setattr(mod.aiohttp, "ClientSession", RedirectSession)
+    with pytest.raises(ValueError, match=r"^ssrf_blocked:"):
+        await mod._fetch_url_bytes("https://example.com/start", 1024)
+    assert calls == ["https://example.com/start"]
 
 
 @pytest.mark.asyncio
@@ -355,7 +443,6 @@ async def test_url_streaming_cap_via_default_fetch(monkeypatch):
             AttachmentRef(kind_hint=None, source="url",
                           url="https://93.184.216.34/a.txt", filename="a.txt"),
             cache_fn=FakeCache(), max_bytes=10)
-    assert _FakeAioSession.last_allow_redirects is False
 
 
 # ---------------------------------------------------------------------------
@@ -424,3 +511,153 @@ def test_request_body_max_bytes_scales_with_limit(monkeypatch):
 def test_request_body_max_bytes_zero_limit_is_unlimited(monkeypatch):
     monkeypatch.setattr(mod, "get_inbound_media_max_bytes", lambda: 0)
     assert request_body_max_bytes() == 0
+
+
+# ---------------------------------------------------------------------------
+# text/plain without an extension (P2.3)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_text_plain_no_extension_inlined():
+    cache = FakeCache()
+    result = await materialize_attachment(
+        AttachmentRef(kind_hint=None, source="base64", data=_b64(b"hello readme"),
+                      filename="README", mime="text/plain"),
+        cache_fn=cache, max_bytes=1000)
+    assert (result.kind, result.mime, result.filename) == ("document", "text/plain", "README")
+    assert result.text == "hello readme"
+    assert result.path == "/cache/x"
+    assert len(cache.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_text_plain_no_extension_binary_cached_not_inlined():
+    cache = FakeCache()
+    result = await materialize_attachment(
+        AttachmentRef(kind_hint=None, source="base64", data=_b64(b"\xff\xfe\x00binary"),
+                      filename="README", mime="text/plain"),
+        cache_fn=cache, max_bytes=1000)
+    assert result.kind == "document"
+    assert result.text is None
+    assert result.path == "/cache/x"
+    assert len(cache.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_text_plain_unnamed_invalid_utf8_cached_not_inlined():
+    cache = FakeCache()
+    result = await materialize_attachment(
+        AttachmentRef(kind_hint=None, source="base64", data=_b64(b"\xff\xfe\x00binary"),
+                      mime="text/plain"),
+        cache_fn=cache, max_bytes=1000)
+    assert (result.kind, result.mime) == ("document", "text/plain")
+    assert result.text is None
+    assert result.path == "/cache/x"
+    assert len(cache.calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# kind_hint tie-breaker through materialization
+# ---------------------------------------------------------------------------
+
+
+class RecordingCache:
+    """Accepts ``default_kind`` like the real cache and records every call."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, data, filename=None, mime_type=None, default_kind=None):
+        self.calls.append((data, filename, mime_type, default_kind))
+        return SimpleNamespace(path="/cache/x")
+
+
+@pytest.mark.asyncio
+async def test_materialize_kind_hint_threaded_when_inconclusive():
+    cache = RecordingCache()
+    result = await materialize_attachment(
+        AttachmentRef(kind_hint="audio", source="base64",
+                      data=_b64(b"plain unrecognized bytes")),
+        cache_fn=cache, max_bytes=1000)
+    assert (result.kind, result.mime) == ("audio", "application/octet-stream")
+    # Authoritative classification, not the (absent) label, reaches the cache.
+    assert cache.calls == [(b"plain unrecognized bytes", "attachment",
+                            "application/octet-stream", "audio")]
+
+
+@pytest.mark.asyncio
+async def test_materialize_kind_hint_does_not_override_sniff():
+    cache = RecordingCache()
+    png = b"\x89PNG\r\n\x1a\n" + b"fake-png"
+    result = await materialize_attachment(
+        AttachmentRef(kind_hint="audio", source="base64", data=_b64(png),
+                      filename="x.png", mime="image/png"),
+        cache_fn=cache, max_bytes=1000)
+    assert (result.kind, result.mime) == ("image", "image/png")
+    assert cache.calls == [(png, "x.png", "image/png", "image")]
+
+
+@pytest.mark.asyncio
+async def test_materialize_real_cache_mp3_named_png_is_audio():
+    # Real cache_media_bytes_async (conftest-isolated HERMES_HOME): sniffed
+    # audio must not be downgraded to a document by the .png / image/png label.
+    mp3 = b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"mp3-payload"
+    result = await materialize_attachment(
+        AttachmentRef(kind_hint=None, source="base64", data=_b64(mp3),
+                      filename="x.png", mime="image/png"),
+        max_bytes=1000)
+    assert (result.kind, result.mime) == ("audio", "audio/mpeg")
+    assert result.cached is not None and result.cached.kind == "audio"
+    assert "audio" in Path(result.path).parts
+    assert Path(result.path).suffix == ".mp3"
+    assert "documents" not in Path(result.path).parts
+
+
+@pytest.mark.asyncio
+async def test_materialize_real_cache_ftyp_m4a_named_mp4_is_audio():
+    m4a = b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00" + b"payload"
+    result = await materialize_attachment(
+        AttachmentRef(kind_hint=None, source="base64", data=_b64(m4a),
+                      filename="x.mp4", mime="video/mp4"),
+        max_bytes=1000)
+    assert (result.kind, result.mime) == ("audio", "audio/mp4")
+    assert result.cached is not None
+    assert (result.cached.kind, result.cached.media_type) == ("audio", "audio/mp4")
+    assert "audio" in Path(result.path).parts
+    assert Path(result.path).suffix == ".m4a"
+    assert "videos" not in Path(result.path).parts
+
+
+@pytest.mark.asyncio
+async def test_materialize_real_cache_audio_webm_is_audio_not_video():
+    webm = b"\x1a\x45\xdf\xa3" + b"\x00" * 16
+    result = await materialize_attachment(
+        AttachmentRef(kind_hint=None, source="base64", data=_b64(webm),
+                      filename="voice.webm", mime="audio/webm"),
+        max_bytes=1000)
+    assert (result.kind, result.mime) == ("audio", "audio/webm")
+    assert result.cached is not None
+    assert (result.cached.kind, result.cached.media_type) == ("audio", "audio/webm")
+    assert "audio" in Path(result.path).parts
+    assert Path(result.path).suffix == ".webm"
+    assert "videos" not in Path(result.path).parts
+
+
+# ---------------------------------------------------------------------------
+# text injection gated on authoritative classification
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("payload", "mime", "ext"), [
+    (b"%PDF-1.4 fakepdf", "application/pdf", ".pdf"),
+    (b"PK\x03\x04fakezip", "application/zip", ".zip"),
+])
+async def test_materialize_content_sniffed_binary_named_txt_not_inlined(payload, mime, ext):
+    out = await materialize_content(
+        [_marker(kind_hint=None, source="base64", data=_b64(payload),
+                 filename="notes.txt", mime="text/plain")],
+        role="user", cache_fn=PathOnlyCache(), max_bytes=1000)
+    assert out == [{"type": "text",
+                    "text": f"[Attachment 'notes.txt' saved at: /cache/notes{ext}]"}]

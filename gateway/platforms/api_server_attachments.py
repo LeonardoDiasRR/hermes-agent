@@ -13,11 +13,10 @@ import base64
 import binascii
 import hashlib
 import inspect
-import ipaddress
-import socket
+import re
 from dataclasses import dataclass, is_dataclass, replace
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 
@@ -25,8 +24,11 @@ from gateway.platforms.base import (
     CachedMedia,
     SUPPORTED_DOCUMENT_TYPES,
     _TEXT_INJECT_EXTENSIONS,
+    cache_audio_from_bytes_async,
     cache_document_from_bytes_async,
+    cache_image_from_bytes_async,
     cache_media_bytes_async,
+    cache_video_from_bytes_async,
     get_inbound_media_max_bytes,
     read_httpx_body_with_limit,
     validate_inbound_media_size,
@@ -82,7 +84,11 @@ _MIME_TO_EXT: dict[str, str] = {}
 for _table in (_IMAGE_EXTS, _VIDEO_EXTS, _AUDIO_EXTS, SUPPORTED_DOCUMENT_TYPES):
     for _ext, _mime in _table.items():
         _MIME_TO_EXT.setdefault(_mime, _ext)
+_MIME_TO_EXT.setdefault("audio/mp4", ".m4a")  # ftypM4A sniffs as audio/mp4
 _DOCUMENT_MIMES = frozenset(SUPPORTED_DOCUMENT_TYPES.values())
+_TEXT_DOCUMENT_MIMES = frozenset(
+    mime for ext, mime in SUPPORTED_DOCUMENT_TYPES.items() if ext in _TEXT_INJECT_EXTENSIONS)
+_BINARY_DOCUMENT_MIMES = _DOCUMENT_MIMES - _TEXT_DOCUMENT_MIMES
 _CANONICAL_AUDIO_MIMES = {"audio/wav", "audio/x-wav", "audio/wave", "audio/mpeg", "audio/mp3"}
 
 
@@ -108,7 +114,14 @@ def _sniff(header: bytes) -> tuple[str, str] | None:
         return "document", "application/pdf"
     if header.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
         return "document", "application/zip"
-    if header.startswith(b"ID3") or (len(header) >= 2 and header[0] == 0xFF and header[1] & 0xE0 == 0xE0):
+    if header.startswith(b"ID3") or (
+            len(header) >= 4 and header[0] == 0xFF and header[1] & 0xE0 == 0xE0
+            and (header[1] >> 1) & 0x03 == 0x01  # layer bits: 01 = Layer III
+            and (header[1] >> 3) & 0x03 != 0x01  # version bits: 01 is reserved
+            and (header[2] >> 4) not in (0, 15)  # bitrate index: 0/15 are reserved
+            and (header[2] >> 2) & 0x03 != 3):  # sampling index: 11 is reserved
+        # A bare 0xFF 0xFE sync (UTF-16 LE BOM / Layer I bits) must not
+        # hijack a declared text/plain body now that sniffing runs first.
         return "audio", "audio/mpeg"
     if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WAVE":
         return "audio", "audio/wav"
@@ -117,6 +130,14 @@ def _sniff(header: bytes) -> tuple[str, str] | None:
     if header.startswith(b"fLaC"):
         return "audio", "audio/flac"
     if len(header) >= 8 and header[4:8] == b"ftyp":
+        brand = header[8:12] if len(header) >= 12 else b""
+        if brand == b"M4A ":
+            return "audio", "audio/mp4"
+        if brand in (b"heic", b"heix", b"hevc"):
+            return "image", "image/heic"
+        if brand == b"mif1":
+            return "image", "image/heif"
+        # avc1/mp41/isom/M4V and unknown brands keep the video/mp4 fallback.
         return "video", "video/mp4"
     return None
 
@@ -128,21 +149,23 @@ def _declared_document_mime(mime: str) -> str:
     return "application/octet-stream"
 
 
-def classify_attachment(ext: str, mime: str | None, header: bytes = b"") -> tuple[str, str]:
+def classify_attachment(ext: str, mime: str | None, header: bytes = b"",
+                        *, kind_hint: str | None = None) -> tuple[str, str]:
     """Return ``(kind, canonical_mime)`` for an attachment.
 
-    Extension first, then declared MIME, then magic sniffing. Extensions
-    that are ambiguous (``.bmp``/``.svg``/``.tiff``) only count as images
-    when the header confirms them.
+    Sniffed bytes first, then extension, then declared MIME, then
+    ``kind_hint`` as a tie-breaker only when the first three are
+    inconclusive. Ambiguous extensions (``.bmp``/``.svg``/``.tiff``) fall
+    back to a document only when sniffing is inconclusive.
     """
     ext = (ext or "").strip().lower()
     if ext and not ext.startswith("."):
         ext = f".{ext}"
     mime = (mime or "").strip().lower().split(";", 1)[0].strip()
+    sniffed = _sniff(header or b"")
+    if sniffed is not None:
+        return sniffed
     if ext in _AMBIGUOUS_IMAGE_EXTS:
-        sniffed = _sniff(header or b"")
-        if sniffed is not None and sniffed[0] == "image":
-            return sniffed
         return "document", _declared_document_mime(mime)
     if ext in _IMAGE_EXTS:
         return "image", _IMAGE_EXTS[ext]
@@ -154,7 +177,6 @@ def classify_attachment(ext: str, mime: str | None, header: bytes = b"") -> tupl
         return "audio", _AUDIO_EXTS[ext]
     if ext in SUPPORTED_DOCUMENT_TYPES:
         return "document", SUPPORTED_DOCUMENT_TYPES[ext]
-    # Unknown / missing extension: declared MIME, then sniffing.
     if mime.startswith("image/"):
         return "image", mime
     if mime.startswith("audio/"):
@@ -163,9 +185,9 @@ def classify_attachment(ext: str, mime: str | None, header: bytes = b"") -> tupl
         return "video", mime
     if mime in _DOCUMENT_MIMES or mime.startswith("text/"):
         return "document", mime
-    sniffed = _sniff(header or b"")
-    if sniffed is not None:
-        return sniffed
+    hint = kind_hint.strip().lower() if isinstance(kind_hint, str) else ""
+    if hint in ("image", "audio", "video"):
+        return hint, mime if mime.startswith(f"{hint}/") else "application/octet-stream"
     return "document", _declared_document_mime(mime)
 
 
@@ -383,16 +405,38 @@ async def _call_fetch_url(fetch_url: Any, url: str, max_bytes: int) -> bytes:
     return await _awaitable(fetch_url(url))
 
 
-async def _call_cache_fn(cache_fn: Any, data: bytes, *, filename: str, mime_type: str) -> Any:
+async def _call_cache_fn(cache_fn: Any, data: bytes, *, filename: str, mime_type: str,
+                         default_kind: str | None = None) -> Any:
     try:
         params = inspect.signature(cache_fn).parameters
     except (TypeError, ValueError):
         return await _awaitable(cache_fn(data, filename=filename, mime_type=mime_type))
     if any(p.kind == p.VAR_KEYWORD for p in params.values()):
-        return await _awaitable(cache_fn(data, filename=filename, mime_type=mime_type))
-    kwargs = {name: value for name, value in (("filename", filename), ("mime_type", mime_type))
+        return await _awaitable(cache_fn(data, filename=filename, mime_type=mime_type,
+                                         default_kind=default_kind))
+    kwargs = {name: value for name, value in (("filename", filename), ("mime_type", mime_type),
+                                              ("default_kind", default_kind))
               if name in params}
     return await _awaitable(cache_fn(data, **kwargs))
+
+
+async def _cache_authoritatively(data: bytes, *, filename: str, ext: str,
+                                 mime: str, kind: str) -> CachedMedia | None:
+    """Cache real bytes under the authoritative kind; filename inference can disagree."""
+    if kind == "document":
+        return await cache_media_bytes_async(data, filename=filename, mime_type=mime,
+                                             default_kind=kind)
+    display = re.sub(r"[^\w.\- ]", "_", filename) if filename else (ext.lstrip(".") or "file")
+    if kind == "image":
+        try:
+            path = await cache_image_from_bytes_async(data, ext=ext or ".jpg")
+        except ValueError:
+            return None
+    elif kind == "video":
+        path = await cache_video_from_bytes_async(data, ext=ext or ".mp4")
+    else:
+        path = await cache_audio_from_bytes_async(data, ext=ext or ".ogg")
+    return CachedMedia(path, mime, kind, display)
 
 
 async def _resolve_attachment(ref, files_store, fetch_url, max_bytes) -> tuple[AttachmentRef, bytes]:
@@ -411,11 +455,11 @@ async def _resolve_attachment(ref, files_store, fetch_url, max_bytes) -> tuple[A
             raise ValueError(f"file_id_not_supported_yet:{ref.file_id}")
         record = await _awaitable(files_store.get(ref.file_id))
         if record is None:
-            raise ValueError(f"file_not_found:{ref.file_id}")
+            raise ValueError("file_not_found:Referenced file was not found in this profile.")
         _validate_attachment_size(record["size"], "media", max_bytes)
         raw = await _awaitable(files_store.read(ref.file_id))
         if raw is None:
-            raise ValueError(f"file_not_found:{ref.file_id}")
+            raise ValueError("file_not_found:Referenced file was not found in this profile.")
         _validate_attachment_size(len(raw), "media", max_bytes)
         ref = replace(ref, filename=ref.filename or record.get("filename"),
                       mime=ref.mime or record.get("mime_type"))
@@ -432,25 +476,44 @@ async def materialize_attachment(ref, *, files_store=None, fetch_url=None, cache
         max_bytes = get_inbound_media_max_bytes()
     ref, raw = await _resolve_attachment(ref, files_store, fetch_url, max_bytes)
     digest = hashlib.sha256(raw).hexdigest()
-    cached = seen.get(digest) if seen is not None else None
+    entry = seen.get(digest) if seen is not None else None
     ext = ref.filename.rsplit(".", 1)[-1] if ref.filename and "." in ref.filename else ""
-    kind, mime = classify_attachment(ext, ref.mime, raw[:512])
+    kind, mime = classify_attachment(ext, ref.mime, raw[:512], kind_hint=ref.kind_hint)
     filename = ref.filename or f"attachment{_MIME_TO_EXT.get(mime, '')}"
-    if cached is not None:
+    # The cache reclassifies by filename/MIME alone, so give it the
+    # authoritative extension (stem preserved) instead of a lying label.
+    cache_filename = filename
+    cache_ext = _MIME_TO_EXT.get(mime)
+    if cache_ext and "." in filename[1:]:
+        cache_filename = f"{filename.rsplit('.', 1)[0]}{cache_ext}"
+    elif cache_ext:
+        cache_filename = f"{filename}{cache_ext}"
+    if entry is not None:
+        cached, image_mime = entry
+        # A new label cannot promote rejected or unvalidated bytes to an image.
+        if kind == "image":
+            if image_mime is None:
+                kind = "document"
+            else:
+                mime = image_mime
         if isinstance(cached, CachedMedia):
             cached = replace(cached, display_name=filename, kind=kind, media_type=mime)
         elif is_dataclass(cached) and hasattr(cached, "display_name"):
             cached = replace(cached, display_name=filename)
     else:
-        cached = await _call_cache_fn(cache_fn or cache_media_bytes_async, raw,
-                                      filename=filename, mime_type=mime)
+        if cache_fn is None:
+            cached = await _cache_authoritatively(
+                raw, filename=cache_filename, ext=cache_ext or "", mime=mime, kind=kind)
+        else:
+            cached = await _call_cache_fn(cache_fn, raw, filename=cache_filename,
+                                          mime_type=mime, default_kind=kind)
         if cached is None:
             kind = "document"
             cached = await cache_document_from_bytes_async(raw, filename)
             if not cached:
                 raise ValueError("invalid_content_part:Attachment could not be cached.")
         if seen is not None:
-            seen[digest] = cached
+            seen[digest] = (cached, mime if kind == "image" else None)
     if isinstance(cached, str):
         path, cached_obj = cached, None
     else:
@@ -458,9 +521,21 @@ async def materialize_attachment(ref, *, files_store=None, fetch_url=None, cache
     data_url = (f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
                 if kind == "image" else None)
     text = None
-    file_ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    if kind == "document" and file_ext in _TEXT_INJECT_EXTENSIONS and len(raw) <= 100_000:
-        text = raw.decode("utf-8", errors="replace")
+    file_ext = "." + ext.lower() if ext else ""
+    declared_mime = (ref.mime or "").strip().lower().split(";", 1)[0].strip()
+    if (kind == "document" and len(raw) <= 100_000
+            and mime not in _BINARY_DOCUMENT_MIMES
+            and declared_mime not in _BINARY_DOCUMENT_MIMES
+            and (mime.startswith("text/") or mime in _TEXT_DOCUMENT_MIMES
+                 or (mime == "application/octet-stream" and file_ext in _TEXT_INJECT_EXTENSIONS))):
+        if file_ext in _TEXT_INJECT_EXTENSIONS:
+            text = raw.decode("utf-8", errors="replace")
+        else:
+            # MIME-only (e.g. extensionless README or unnamed): only inline real UTF-8.
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                text = None
     return MaterializedAttachment(kind=kind, mime=mime, filename=filename, path=path,
                                   sha256=digest, data_url=data_url, text=text, cached=cached_obj)
 
@@ -501,43 +576,48 @@ async def materialize_content(content, *, role, files_store=None, fetch_url=None
     return out
 
 
-async def _fetch_url_bytes(url, max_bytes) -> bytes:
-    """Fetch an https URL under the media cap, rejecting private addresses.
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_MAX_REDIRECTS = 10
 
-    shortcut: DNS resolved once before connect (no rebind pinning), upgrade if SSRF rebinding is reported.
-    """
+
+async def _fetch_url_bytes(url, max_bytes) -> bytes:
+    """Fetch an https URL under the media cap, using the gateway SSRF policy."""
     parsed = urlparse(url or "")
     if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError(f"ssrf_blocked:{url}")
     if max_bytes is None:
         max_bytes = get_inbound_media_max_bytes()
+    # Import at call time so tests can monkeypatch utils.url_safety.
+    from utils.url_safety import async_is_safe_url
+
     try:
-        infos = await asyncio.to_thread(socket.getaddrinfo, parsed.hostname, 443)
-    except OSError:
-        raise ValueError(f"ssrf_blocked:{parsed.hostname}") from None
-    for info in infos:
-        sockaddr = info[4] if len(info) > 4 else ()
-        if not sockaddr:
-            continue
-        try:
-            address = ipaddress.ip_address(str(sockaddr[0]).split("%", 1)[0])
-        except ValueError:
-            raise ValueError(f"ssrf_blocked:{sockaddr[0]}") from None
-        if (address.is_private or address.is_loopback or address.is_link_local
-                or address.is_reserved or address.is_multicast or address.is_unspecified):
-            raise ValueError(f"ssrf_blocked:{sockaddr[0]}")
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
-            async with session.get(url, allow_redirects=False) as resp:
-                if 300 <= resp.status < 400:
-                    raise ValueError(f"ssrf_blocked:redirect from {url}")
-                if not 200 <= resp.status < 300:
-                    raise ValueError(f"file_download_failed:HTTP {resp.status}")
-                try:
-                    return await read_httpx_body_with_limit(
-                        resp, media_type="attachment",
-                        body=resp.content.iter_chunked(64 * 1024), max_bytes=max_bytes)
-                except ValueError as exc:
-                    raise ValueError(f"file_too_large:{exc}") from None
+        async with asyncio.timeout(30):
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+                current = url
+                for _ in range(_MAX_REDIRECTS + 1):
+                    hop = urlparse(current)
+                    if (hop.scheme != "https" or not hop.hostname
+                            or not await async_is_safe_url(current)):
+                        raise ValueError("Blocked URL targeting a private or internal address")
+                    async with session.get(current, allow_redirects=False) as resp:
+                        location = resp.headers.get("Location")
+                        if resp.status in _REDIRECT_STATUSES and location:
+                            current = urljoin(current, location)
+                            continue
+                        if not 200 <= resp.status < 300:
+                            raise ValueError(f"file_download_failed:HTTP {resp.status}")
+                        try:
+                            return await read_httpx_body_with_limit(
+                                resp, media_type="attachment",
+                                body=resp.content.iter_chunked(64 * 1024), max_bytes=max_bytes)
+                        except ValueError as exc:
+                            raise ValueError(f"file_too_large:{exc}") from None
+                raise ValueError("Too many redirects")
+    except ValueError as exc:
+        # Blocked hops raise ValueError; the file_* errors raised above pass
+        # through unchanged.
+        if str(exc).startswith(("file_too_large:", "file_download_failed:")):
+            raise
+        raise ValueError(f"ssrf_blocked:{url}") from None
     except (aiohttp.ClientError, TimeoutError) as exc:
         raise ValueError("file_download_failed:Could not download attachment.") from exc
